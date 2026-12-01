@@ -1,11 +1,16 @@
-// Rubik's Cube solver: Kociemba's two-phase algorithm, implemented from its
-// published description (cubie coordinates, phase-1 IDA* into the subgroup
-// <U, D, R2, F2, L2, B2>, phase-2 finish), plus a deterministic improvement
-// search that re-runs the two phases across cube orientations (identity,
-// inverse, and the two other views about the URF corner axis) under fixed
-// node budgets, keeping the shortest solution found. Every lookup table is
-// computed at startup in memory. The search never reads the clock: budgets
-// are node counts, so two runs write byte-identical outputs.
+// Rubik's Cube solver v2: Kociemba's two-phase algorithm, implemented from
+// its published description (cubie coordinates, phase-1 IDA* into the
+// subgroup <U, D, R2, F2, L2, B2>, phase-2 finish), searched across cube
+// orientations (identity, inverse, and the two other views about the URF
+// corner axis). v2 changes over v1: a third phase-1 pruning table
+// (twist x flip), a commutation-aware solution simplifier, persistent
+// per-variant phase-2 memoisation, and a deterministic multi-pass node
+// scheduler that first gives every variant a small slice, then funds the
+// most promising variants from a per-cube pool, and finally spends a
+// reserved pool on stubborn cubes with the phase-1 length cap raised.
+// Every lookup table is computed at startup in memory. The search never
+// reads the clock: budgets are node counts, so two runs write
+// byte-identical outputs.
 
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -306,6 +311,7 @@ const prunTS = bfs18(2187 * 495, SLICE_GOAL, twistMove, sliceMove, 495);
 const prunFS = bfs18(2048 * 495, SLICE_GOAL, flipMove, sliceMove, 495);
 const prunCS = bfs10(40320 * 24, 0, cornerMove, slice2Move);
 const prunES = bfs10(40320 * 24, 0, edgeMove, slice2Move);
+const prunTF = bfs18(2187 * 2048, 0, twistMove, flipMove, 2048);
 
 /* ---------------- search ---------------- */
 const p1Stack = new Int32Array(32);
@@ -332,11 +338,40 @@ function simplify(moves) {
   }
 }
 
+// Opposite faces commute, so two turns of one face separated only by turns
+// of the opposite face can be merged (or cancelled). This never changes the
+// cube state and never lengthens the sequence.
+const TURNVAL = [1, 2, 3];
+function simplifyCommute(moves) {
+  let arr = simplify(moves);
+  for (;;) {
+    let merged = false;
+    outer:
+    for (let i = 0; i < arr.length; i++) {
+      const f = (arr[i] / 3) | 0, opp = (f + 3) % 6;
+      for (let j = i + 1; j < arr.length; j++) {
+        const fj = (arr[j] / 3) | 0;
+        if (fj === f) {
+          const sum = (TURNVAL[arr[i] % 3] + TURNVAL[arr[j] % 3]) % 4;
+          arr.splice(j, 1);
+          if (sum === 0) arr.splice(i, 1);
+          else arr[i] = f * 3 + (sum === 1 ? 0 : sum === 2 ? 1 : 2);
+          merged = true;
+          break outer;
+        }
+        if (fj !== opp) break;
+      }
+    }
+    if (!merged) return simplify(arr);
+    arr = simplify(arr);
+  }
+}
+
 function phase2(cpI, epI, s2I, depthLeft, len2Total, lastFace, lastLastFace, len1used, ctx) {
   if (ctx.budget-- <= 0) { ctx.budget = 0; return false; }
   if (cpI === 0 && epI === 0 && s2I === 0) {
     const used = len2Total - depthLeft;
-    const full = simplify(
+    const full = simplifyCommute(
       Array.from(p1Stack.slice(0, len1used)).concat(Array.from(p2Stack.slice(0, used))));
     if (!ctx.best || full.length < ctx.best.length) { ctx.best = full; ctx.cap = full.length - 1; }
     return true;
@@ -382,7 +417,7 @@ function phase1(cubie0, twist, flip, slice, depthLeft, len1Total, lastFace, last
     if (twist === 0 && flip === 0 && slice === SLICE_GOAL) tryPhase2(cubie0, len1Total, ctx);
     return;
   }
-  const h = Math.max(prunTS[twist * 495 + slice], prunFS[flip * 495 + slice]);
+  const h = Math.max(prunTS[twist * 495 + slice], prunFS[flip * 495 + slice], prunTF[twist * 2048 + flip]);
   if (h > depthLeft) return;
   const at = len1Total - depthLeft;
   for (let m = 0; m < 18; m++) {
@@ -396,15 +431,15 @@ function phase1(cubie0, twist, flip, slice, depthLeft, len1Total, lastFace, last
   }
 }
 
-function solveVariant(cubie, cap, budgetNodes) {
-  const ctx = { cap, best: null, budget: budgetNodes, memo: new Map() };
+function solveVariant(cubie, cap, budgetNodes, memo, len1Cap, len1Min) {
+  const ctx = { cap, best: null, budget: budgetNodes, memo };
   const tw = twistOf(cubie.co), fl = flipOf(cubie.eo), sl = sliceOf(cubie.ep);
-  const lb = Math.max(prunTS[tw * 495 + sl], prunFS[fl * 495 + sl]);
-  for (let len1 = lb; len1 <= ctx.cap; len1++) {
+  const lb = Math.max(prunTS[tw * 495 + sl], prunFS[fl * 495 + sl], prunTF[tw * 2048 + fl]);
+  for (let len1 = Math.max(lb, len1Min ?? lb); len1 <= Math.min(ctx.cap, len1Cap); len1++) {
     if (ctx.budget <= 0) break;
     phase1(cubie, tw, fl, sl, len1, len1, -1, -1, ctx);
   }
-  return ctx.best;
+  return ctx;
 }
 
 /* ---------------- orientations ---------------- */
@@ -455,12 +490,29 @@ function isSolvedCubie(c) {
   return true;
 }
 
-function solveCube(str) {
+/* ---------------- per-cube solver + deterministic scheduler -------------
+ * Each cube keeps six variant states (identity / inverse / two rotated
+ * views, each with its own persistent phase-2 memo). A variant whose
+ * enumeration completes is marked done and never re-run: it has already
+ * proved its own minimum. Pass 1 gives every variant a small slice.
+ * Pass 2 funds cubes worst-first from a per-cube pool in variant priority
+ * order. Pass 3 spends a reserved pool on stubborn cubes (best >= 19),
+ * raising the phase-1 length cap from 12 to 13 on the identity and
+ * inverse variants. All budgets are node counts: fully deterministic. */
+const PASS1_NODES = 3500000;
+const PASS2_POOL = 30000000;
+const PASS3_POOL = 15000000;
+const LEN1_CAP = 12;
+const LEN1_CAP_STUBBORN = 13;
+const STUBBORN_LEN = 19;
+const GOOD_ENOUGH = 15;
+
+function makeState(str) {
   const cubie = fromFacelets(str);
-  if (cubie === null || isSolvedCubie(cubie)) return [];
+  if (cubie === null || isSolvedCubie(cubie)) return null;
   const variants = [
-    { cubie, inv: false, faceBack: null, budget: 12000000 },
-    { cubie: invertCubie(cubie), inv: true, faceBack: null, budget: 6000000 },
+    { cubie, inv: false, faceBack: null },
+    { cubie: invertCubie(cubie), inv: true, faceBack: null },
   ];
   let curStr = str, back = null;
   for (let r = 0; r < 2; r++) {
@@ -468,28 +520,66 @@ function solveCube(str) {
     curStr = step.str;
     back = back === null ? step.faceBack : step.faceBack.map((q1) => back[q1]);
     const rc = fromFacelets(curStr);
-    variants.push({ cubie: rc, inv: false, faceBack: back, budget: 4500000 });
-    variants.push({ cubie: invertCubie(rc), inv: true, faceBack: back, budget: 4500000 });
+    variants.push({ cubie: rc, inv: false, faceBack: back });
+    variants.push({ cubie: invertCubie(rc), inv: true, faceBack: back });
   }
-  let best = null;
-  for (const v of variants) {
-    if (best && best.length <= 14) break;
-    const sol = solveVariant(v.cubie, best ? best.length - 1 : 22, v.budget);
-    if (!sol) continue;
-    let mapped = v.inv ? invertMoves(sol) : sol;
+  for (const v of variants) { v.memo = new Map(); v.done12 = false; v.done13 = false; }
+  return { variants, best: null };
+}
+
+function runVariant(st, v, budget, len1Cap) {
+  const doneKey = len1Cap <= LEN1_CAP ? 'done12' : 'done13';
+  if (v[doneKey] || budget <= 0) return 0;
+  const cap = st.best ? st.best.length - 1 : 22;
+  const len1Min = len1Cap > LEN1_CAP && v.done12 ? LEN1_CAP + 1 : null;
+  const ctx = solveVariant(v.cubie, cap, budget, v.memo, len1Cap, len1Min);
+  if (ctx.best) {
+    let mapped = v.inv ? invertMoves(ctx.best) : ctx.best;
     if (v.faceBack) mapped = mapBackMoves(mapped, v.faceBack);
-    mapped = simplify(mapped);
-    if (!best || mapped.length < best.length) best = mapped;
+    mapped = simplifyCommute(mapped);
+    if (!st.best || mapped.length < st.best.length) st.best = mapped;
   }
-  return best ?? [];
+  if (ctx.budget > 0) {
+    v[doneKey] = true;
+    if (len1Cap > LEN1_CAP) v.done12 = true;
+  }
+  return budget - ctx.budget;
 }
 
 /* ---------------- main ---------------- */
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
-for (const id of readdirSync(I).sort()) {
+const ids = readdirSync(I).sort();
+const cubes = ids.map((id) => {
   const str = readFileSync(join(I, id, 'cube.txt'), 'utf8').trim();
-  const sol = solveCube(str);
-  mkdirSync(join(O, id), { recursive: true });
-  writeFileSync(join(O, id, 'solution.txt'), sol.map(moveName).join(' ') + '\n');
+  return { id, st: makeState(str) };
+});
+for (const c of cubes) {
+  if (!c.st) continue;
+  for (const v of c.st.variants) {
+    if (c.st.best && c.st.best.length <= 14) break;
+    runVariant(c.st, v, PASS1_NODES, LEN1_CAP);
+  }
+}
+const worstFirst = cubes.filter((c) => c.st)
+  .sort((a, b) => ((b.st.best?.length ?? 99) - (a.st.best?.length ?? 99)) || (a.id < b.id ? -1 : 1));
+for (const c of worstFirst) {
+  let pool = PASS2_POOL;
+  for (const v of c.st.variants) {
+    if (pool <= 0 || (c.st.best && c.st.best.length <= GOOD_ENOUGH)) break;
+    pool -= runVariant(c.st, v, pool, LEN1_CAP);
+  }
+}
+for (const c of worstFirst) {
+  if (!c.st.best || c.st.best.length < STUBBORN_LEN) continue;
+  let pool = PASS3_POOL;
+  for (const v of [c.st.variants[0], c.st.variants[1]]) {
+    if (pool <= 0) break;
+    pool -= runVariant(c.st, v, pool, LEN1_CAP_STUBBORN);
+  }
+}
+for (const c of cubes) {
+  const sol = c.st ? (c.st.best ?? []) : [];
+  mkdirSync(join(O, c.id), { recursive: true });
+  writeFileSync(join(O, c.id, 'solution.txt'), sol.map(moveName).join(' ') + '\n');
 }
